@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PetitPad</string>
+    <string name="a11y_label">PetitPad 手柄触控映射服务</string>
+    <string name="a11y_desc">识别《星布谷地》的焦点和窗口范围，仅在游戏前台把手柄输入转为触控。游戏内摇杆需要 Android 14 或更新版本。</string>
+</resources>

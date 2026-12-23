@@ -1,0 +1,8 @@
+build/
+dist/
+*.apk
+*.idsig
+*.jks
+*.p12
+__pycache__/
+android/tests/java-test-*/
