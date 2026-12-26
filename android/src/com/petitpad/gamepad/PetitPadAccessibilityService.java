@@ -7,7 +7,9 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Bitmap;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -20,6 +22,8 @@ import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+
+import java.util.function.Consumer;
 
 /** Routes the selected controller to the focused game on the tablet's main display. */
 public final class PetitPadAccessibilityService extends AccessibilityService {
@@ -85,7 +89,7 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
         if (connected) return;
         connected = true;
         padState = PadState.getInstance(this);
-        touches = new GameTouchController(this, mainHandler, padState);
+        touches = new GameTouchController(this, mainHandler, padState, this::capturePrompt);
         windowThread = new HandlerThread("PetitPadWindow");
         windowThread.start();
         windowHandler = new Handler(windowThread.getLooper());
@@ -99,6 +103,85 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
         padState.requestDeviceScan();
         Log.d(TAG, "accessibility connected");
         requestTarget();
+    }
+
+    private void capturePrompt(String action, Consumer<VaultPrompt.Match> result) {
+        if (Build.VERSION.SDK_INT < 34 || focusedWindowId < 0 || !padState.canDispatchGestures()) {
+            result.accept(VaultPrompt.Match.FAILED);
+            return;
+        }
+        int windowId = focusedWindowId, revision = windowRevision;
+        int width = gameBounds.width(), height = gameBounds.height();
+        Handler worker = windowHandler;
+        takeScreenshotOfWindow(windowId, getMainExecutor(), new TakeScreenshotCallback() {
+            @Override public void onSuccess(ScreenshotResult screenshot) {
+                HardwareBuffer buffer = screenshot.getHardwareBuffer();
+                if (connected && revision == windowRevision && focusedWindowId == windowId
+                        && buffer.getWidth() == width && buffer.getHeight() == height
+                        && worker.post(() -> {
+                            VaultPrompt.Match match = matchPrompt(action, buffer, screenshot);
+                            if (NativeCore.isLoaded()) {
+                                padState.traceInput("rust-analyze " + action + " "
+                                        + NativeCore.lastAnalysisUs() + "us", 0);
+                            }
+                            mainHandler.post(() -> result.accept(connected && revision == windowRevision
+                                    && focusedWindowId == windowId ? match : VaultPrompt.Match.FAILED));
+                        })) return;
+                buffer.close();
+                result.accept(VaultPrompt.Match.FAILED);
+            }
+
+            @Override public void onFailure(int errorCode) {
+                padState.traceInput(action + "-capture-error " + errorCode, 0);
+                // Error 3 = system says the previous screenshot was too recent. Report it
+                // separately so the caller can back off instead of treating it as "absent".
+                result.accept(errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+                        ? VaultPrompt.Match.RATE_LIMITED : VaultPrompt.Match.FAILED);
+            }
+        });
+    }
+
+    private static VaultPrompt.Match matchPrompt(String action, HardwareBuffer buffer, ScreenshotResult screenshot) {
+        Bitmap hardware = null, pixels = null;
+        try {
+            hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.getColorSpace());
+            if (hardware == null) return VaultPrompt.Match.FAILED;
+            pixels = hardware.copy(Bitmap.Config.ARGB_8888, false);
+            if (pixels == null) return VaultPrompt.Match.FAILED;
+            if (NativeCore.isLoaded()) {
+                return NativeCore.analyzeBitmap(pixels, NativeCore.queryModeForAction(action));
+            }
+            int width = pixels.getWidth(), height = pixels.getHeight();
+            switch (action) {
+                case "a_press": {
+                    DialogChoices.Match dlg = DialogChoices.find(width, height, pixels::getPixel);
+                    if (dlg != null && (dlg.size() > 0 || dlg.continueMarker)) return dlg;
+                    return InteractPrompt.find(width, height, pixels::getPixel);
+                }
+                case "close_ui_smart": {
+                    TabletMapScreen.Target t = TabletMapScreen.find("map", width, height, pixels::getPixel);
+                    if (t == null) return null;
+                    if (t.view == TabletMapScreen.View.WORLD) {
+                        return new TabletMapScreen.Target(TabletMapScreen.View.WORLD, 0, 0, false);
+                    }
+                    if (t.view == TabletMapScreen.View.PHONE) {
+                        return new TabletMapScreen.Target(TabletMapScreen.View.PHONE, 157, 220, false);
+                    }
+                    return new TabletMapScreen.Target(TabletMapScreen.View.MAP, 2427, 91, false);
+                }
+                case "interact": return InteractPrompt.find(width, height, pixels::getPixel);
+                case "dialog": return DialogChoices.find(width, height, pixels::getPixel);
+                case "map": case "memo": case "guidebook":
+                    return TabletMapScreen.find(action, width, height, pixels::getPixel);
+                default: return VaultPrompt.find(width, height, pixels::getPixel);
+            }
+        } catch (RuntimeException e) {
+            return VaultPrompt.Match.FAILED;
+        } finally {
+            if (pixels != null) pixels.recycle();
+            if (hardware != null) hardware.recycle();
+            buffer.close();
+        }
     }
 
     @Override
@@ -188,8 +271,9 @@ public final class PetitPadAccessibilityService extends AccessibilityService {
     }
 
     private void applyTarget(int windowId, Rect bounds) {
+        boolean changedWindow = focusedWindowId != windowId;
         focusedWindowId = windowId;
-        if (!gameBounds.equals(bounds)) {
+        if (changedWindow || !gameBounds.equals(bounds)) {
             padState.clearInputState();
             touches.release();
             gameBounds.set(bounds);

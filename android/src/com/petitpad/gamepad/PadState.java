@@ -253,7 +253,7 @@ public final class PadState implements InputManager.InputDeviceListener {
             new ActionSpec("use_tool", "使用手持工具", "core", "mouse_left", "鼠标左键", "hold", "r2", 0.88f, 0.78f),
             new ActionSpec("sprint", "冲刺 / 取消冲刺", "core", "mouse_right", "鼠标右键", "tap", "r1", 0.79f, 0.82f),
             new ActionSpec("interact", "交互 / 拾取", "core", "F", "F", "hold", "south", 0.78f, 0.62f),
-            new ActionSpec("vault", "翻越（平板待校准）", "core", "SPACE", "Space", "hold", "north", 0.89f, 0.58f),
+            new ActionSpec("vault", "翻越（看到黄色提示）", "core", "SPACE", "Space", "hold", "north", 0.89f, 0.58f),
             new ActionSpec("close_ui", "关闭当前界面", "core", "ESC", "Esc", "tap", "east", 0.94f, 0.09f),
             new ActionSpec("slow_walk", "慢走", "core", "LCTRL", "LeftCtrl", "hold", "l3", 0.14f, 0.86f),
             new ActionSpec("meal", "便携餐食", "core", "Z", "Z", "tap", "dpad_down", 0.68f, 0.84f),
@@ -1348,6 +1348,12 @@ public final class PadState implements InputManager.InputDeviceListener {
             root.put("android_a11y", accessibilityRunning);
             root.put("android_axes_supported", Build.VERSION.SDK_INT >= 34);
             root.put("android_routing", canDispatchGestures());
+            JSONObject nativeObj = new JSONObject();
+            nativeObj.put("loaded", NativeCore.isLoaded());
+            nativeObj.put("version", NativeCore.version());
+            nativeObj.put("last_analysis_us", NativeCore.lastAnalysisUs());
+            nativeObj.put("total_analyses", NativeCore.totalAnalyses());
+            root.put("native_engine", nativeObj);
             return root.toString();
         } catch (JSONException e) {
             return "{}";

@@ -1378,7 +1378,20 @@ function applyState(state){
     const mappingStatus = !enabled ? "映射已暂停" : !device ? "等待连接手柄"
       : needAndroidA11y ? "请开启 PetitPad 无障碍服务" : state.android_routing ? "游戏前台 · 映射中"
       : "切回《星布谷地》后生效";
-    document.getElementById("stampText").textContent = "PetitPad Android · 《星布谷地》手柄映射";
+    const ne = state.native_engine;
+    const rustStamp = ne && ne.loaded
+      ? ` · Rust ARM64${ne.total_analyses > 0 ? ` · ${ne.last_analysis_us} µs` : ""}`
+      : (ne ? " · Java 回退" : "");
+    document.getElementById("stampText").textContent = `PetitPad Android 0.4.0${rustStamp}`;
+    const diagNativeRow = document.getElementById("diagNativeRow");
+    const diagNative = document.getElementById("diagNative");
+    if(diagNativeRow && diagNative && ne){
+      diagNativeRow.hidden = false;
+      diagNative.textContent = ne.loaded
+        ? `${ne.version || "Rust ARM64"}${ne.total_analyses > 0 ? ` · ${ne.last_analysis_us} µs (${ne.total_analyses} 次)` : " · 已加载"}`
+        : `${ne.version || "Java 回退"} · 未加载`;
+      diagNative.className = ne.loaded ? "ok" : "warn";
+    }
     document.getElementById("focusState").textContent = mappingStatus;
     diagGame.textContent = state.foreground ? "游戏窗口在前台" : "等待游戏窗口";
     diagGame.className = state.foreground ? "ok" : "warn";
@@ -1554,7 +1567,7 @@ function showServiceDown(){
   warn.hidden = false;
   document.getElementById("focusWarnTitle").textContent = "后台服务已断开";
   document.getElementById("focusWarnText").textContent =
-    "无法连接本地服务 127.0.0.1:" + (location.port || "8765") +
+    "无法连接本地服务 localhost:" + (location.port || "8765") +
     "。请重新运行 PetitPad.exe；若刚升级覆盖过，先在任务管理器结束残留的旧进程，避免两个实例抢占端口和手柄。";
 }
 async function poll(){
@@ -1710,11 +1723,17 @@ const demoEdit = params.get("edit");
 const demo = params.get("demo") === "1";
 
 if(workbenchApi.isAndroid){
+  document.body.classList.add("android-tablet");
   for(const id of ["desktopLayoutGuide", "layoutOriginalKey", "buildSection"]){
     document.getElementById(id).style.display = "none";
   }
   document.querySelector("#power .pill-kbd").style.display = "none";
   document.getElementById("power").title = "暂停或恢复映射";
+  const backHomeBtn = document.getElementById("androidBackHome");
+  if(backHomeBtn){
+    backHomeBtn.hidden = false;
+    backHomeBtn.onclick = () => workbenchApi.goHome();
+  }
 }
 drawPad(demoKind ? normalizeKind(demoKind) : "playstation", false);
 renderSeg();

@@ -120,6 +120,7 @@ STUBS = {
                 pending=null;
                 callback.onCompleted(dispatched.get(dispatched.size()-1));
             }
+            public boolean pendingGesture() { return pending != null; }
         }
     """,
     f"{PACKAGE}/MenuNavigation.java": """
@@ -141,12 +142,19 @@ STUBS = {
         final class MenuOverlay {
             static boolean visible;
             static int cursorX, cursorY;
+            static String mode = "";
+            static int dialogLeft, dialogTop, dialogRight, dialogBottom;
             MenuOverlay(AccessibilityService s) { visible = false; }
             boolean pointer(Rect b,int x,int y,boolean ready) {
-                visible=true; cursorX=x; cursorY=y; return true;
+                visible=true; cursorX=x; cursorY=y; mode="pointer"; return true;
             }
             boolean tools(Rect b,int x,int y,boolean selected) {
-                visible=true; cursorX=x; cursorY=y; return true;
+                visible=true; cursorX=x; cursorY=y; mode="tools"; return true;
+            }
+            boolean dialog(Rect b,int l,int t,int r,int d) {
+                visible=true; mode="dialog";
+                dialogLeft=l; dialogTop=t; dialogRight=r; dialogBottom=d;
+                cursorX=(l+r)/2; cursorY=(t+d)/2; return true;
             }
             void hide() { visible=false; }
         }
@@ -155,6 +163,20 @@ STUBS = {
         package com.petitpad.gamepad;
         final class PetitPadAccessibilityService {
             static void refreshRoutingIfRunning() {}
+        }
+    """,
+    f"{PACKAGE}/NativeCore.java": """
+        package com.petitpad.gamepad;
+        final class NativeCore {
+            static final int WATCHDOG_PRESENT = 0;
+            static final int WATCHDOG_ABSENT = 1;
+            static final int WATCHDOG_MOVED = 2;
+            static final int WATCHDOG_UNREADABLE = 3;
+            static final int WATCHDOG_RATE_LIMITED = 4;
+            static boolean isLoaded() { return false; }
+            static long[] watchdogEval(boolean active, float hx, float hy, int misses,
+                                       long firstMiss, long unreadableSince, long interval,
+                                       int outcome, long now) { return null; }
         }
     """,
 }
@@ -204,7 +226,8 @@ def state_shim(source):
             pressedButtons.clear(); axisButtons.clear(); chordResolver.reset();
             lx=ly=rx=ry=lt=rt=0;
         }
-        void traceInput(String message, long time) {}
+        static final java.util.List<String> traces = new java.util.ArrayList<>();
+        void traceInput(String message, long time) { traces.add(message); }
         void requestButtonFeedback() {}
         int segmentMs() { return 16; }
         int gapMs() { return 32; }
@@ -261,12 +284,29 @@ def main():
             files.append(path)
         files.extend(source / f"{name}.java" for name in
                      ("PadChordResolver", "GameTouchController", "GameHud", "CameraMotion", "ToolAim"))
+        if (source / "VaultPrompt.java").is_file():
+            files.append(source / "VaultPrompt.java")
+        if (source / "TabletMapScreen.java").is_file():
+            files.append(source / "TabletMapScreen.java")
+        if (source / "InteractPrompt.java").is_file():
+            files.append(source / "InteractPrompt.java")
+        if (source / "DialogChoices.java").is_file():
+            files.append(source / "DialogChoices.java")
         if navigation.exists():
             files.append(navigation)
         files.append(HERE / "AuditCases.java")
         subprocess.run([*compiler, "-source", "17", "-target", "17", "-encoding", "UTF-8",
                         "-d", scratch, *files], check=True)
-        return subprocess.run([java, "-cp", scratch, "com.petitpad.gamepad.AuditCases", *args]).returncode
+        # Optional real-capture fixtures for the dialogue detector test. When
+        # the folder is absent the case reports SKIP instead of failing.
+        fixtures_env = os.environ.get("DIALOG_FIXTURES")
+        if fixtures_env:
+            fixtures = Path(fixtures_env).resolve()
+        else:
+            candidate = (HERE.parents[2] / "evidence").resolve()
+            fixtures = candidate if candidate.is_dir() else Path("")
+        return subprocess.run([java, f"-Ddialog.fixtures={fixtures}", "-cp", scratch,
+                               "com.petitpad.gamepad.AuditCases", *args]).returncode
 
 
 if __name__ == "__main__":

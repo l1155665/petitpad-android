@@ -31,6 +31,18 @@ final class MenuOverlay {
         return true;
     }
 
+    /**
+     * Selection marker on the current dialogue choice row: an outline around
+     * the whole row plus a left arrow, so the option text inside stays readable
+     * (the old centred circle covered the middle characters).
+     */
+    boolean dialog(Rect bounds, int left, int top, int right, int bottom) {
+        if (!show(bounds)) return false;
+        view.setDialog(left - bounds.left, top - bounds.top, right - bounds.left, bottom - bounds.top,
+                "左杆/十字键 上下选择 · A确认 · B返回");
+        return true;
+    }
+
     private boolean show(Rect bounds) {
         if (view != null) return true;
         CursorView next = new CursorView(service);
@@ -64,6 +76,8 @@ final class MenuOverlay {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float x, y;
         private boolean selected;
+        private boolean dialogMode;
+        private float dl, dt, dr, db;
         private String guide = "";
 
         CursorView(AccessibilityService service) { super(service); }
@@ -72,6 +86,16 @@ final class MenuOverlay {
             this.x = x;
             this.y = y;
             this.selected = selected;
+            this.dialogMode = false;
+            this.guide = guide;
+            invalidate();
+        }
+
+        void setDialog(float l, float t, float r, float b, String guide) {
+            this.x = (l + r) / 2f;
+            this.y = (t + b) / 2f;
+            this.dl = l; this.dt = t; this.dr = r; this.db = b;
+            this.dialogMode = true;
             this.guide = guide;
             invalidate();
         }
@@ -89,6 +113,36 @@ final class MenuOverlay {
             paint.setColor(Color.WHITE);
             paint.setTextAlign(Paint.Align.CENTER);
             canvas.drawText(guide, center, 33 * scale, paint);
+            if (dialogMode) {
+                // Row outline + left arrow only: nothing is drawn over the text.
+                float pad = 8 * scale;
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(6 * scale);
+                paint.setColor(0xdd222632);
+                canvas.drawRoundRect(dl - pad, dt - pad, dr + pad, db + pad, 18 * scale, 18 * scale, paint);
+                paint.setStrokeWidth(3 * scale);
+                paint.setColor(0xfffce96e);
+                canvas.drawRoundRect(dl - pad, dt - pad, dr + pad, db + pad, 18 * scale, 18 * scale, paint);
+                float ax = dl - 26 * scale;
+                float ay = (dt + db) / 2f;
+                android.graphics.Path arrow = new android.graphics.Path();
+                arrow.moveTo(ax - 14 * scale, ay);
+                arrow.lineTo(ax + 10 * scale, ay - 15 * scale);
+                arrow.lineTo(ax + 10 * scale, ay + 15 * scale);
+                arrow.close();
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xdd222632);
+                canvas.drawPath(arrow, paint);
+                paint.setColor(0xfffce96e);
+                arrow.reset();
+                arrow.moveTo(ax - 8 * scale, ay);
+                arrow.lineTo(ax + 6 * scale, ay - 10 * scale);
+                arrow.lineTo(ax + 6 * scale, ay + 10 * scale);
+                arrow.close();
+                canvas.drawPath(arrow, paint);
+                paint.setStyle(Paint.Style.FILL);
+                return;
+            }
             if (x < 0 || y < 0) return;
             float radius = (selected ? 27 : 13) * scale;
             paint.setStyle(Paint.Style.STROKE);

@@ -16,10 +16,17 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /** Runs one Android gesture stream for movement, camera, taps and held buttons. */
 final class GameTouchController {
     private static final int TAP_SEGMENT_MS = 32;
+    private static final String VAULT = "vault";
+    private static final String INTERACT = "interact";
+    private static final String MAP = "map";
+    private static final String VERIFIED_PREFIX = "tablet_hud_";
+    private static final int PROMPT_MAX_AGE_MS = 220;
+    interface PromptCapture { void capture(String action, Consumer<VaultPrompt.Match> result); }
     private final CameraMotion camera = new CameraMotion();
     private final ToolAim toolAim = new ToolAim();
     private ToolAim.Drag toolDrag;
@@ -71,6 +78,7 @@ final class GameTouchController {
     private final AccessibilityService service;
     private final Handler handler;
     private final PadState state;
+    private final PromptCapture promptCapture;
     private final Rect bounds = new Rect();
     private final Queue<PadState.ActionSpec> taps = new ArrayDeque<>();
     private final Map<String, PointF> held = new LinkedHashMap<>();
@@ -84,11 +92,64 @@ final class GameTouchController {
     private float[] axes = new float[4];
     private float[] aimAxes = new float[2];
     private final float[] pendingPulse = new float[4];
+    private boolean vaultHeld, interactHeld, promptChecking;
+    private boolean contextHoldActive;
+    private PointF contextHoldPoint;
+    private int promptRequest;
+    private long promptExpires;
+    private static final long MAP_SETTLE_MS = 490, MAP_TIMEOUT_MS = 3600;
+    private final Runnable mapPoll = this::inspectMap;
+    private int mapRequest, mapScrolls;
+    private long mapDeadline;
+    private String phoneApp;
+    private boolean mapClosing, mapTappedPhone, mapTappedIcon, mapTappedClose, shortcutMapOpen;
+
+    // NPC dialogue choice list (tablet). While active, the left stick / D-pad pick
+    // a row, A confirms it, up/down also move the visible selection ring. The
+    // first A press on a plain dialogue only asks whether choices are on screen:
+    // if not, the normal context prompt (interact / map) runs untouched.
+    private static final String DIALOG_ACTION = "dialog";
+    private static final String DIALOG_TAP_PREFIX = "dialog_row_";
+    private static final int DIALOG_TIMEOUT_MS = 3600, DIALOG_POLL_MS = 450, DIALOG_REVERIFY_MS = 400;
+    private static final int DIALOG_MAX_ROWS = 5, DIALOG_STICK_MS = 34;
+    private boolean dialogActive, dialogPending, dialogDrain, dialogStickHeld;
+    private boolean dialogConfirmHeld, replayPending, dialogCheckInFlight, dialogInspecting;
+    private boolean contextHoldChecking, closeUiChecking;
+    private int dialogSelected = -1, dialogRows, dialogRequest, contextHoldRequest, closeUiRequest;
+    // AOSP AccessibilityService.ACCESSIBILITY_TAKE_SCREENSHOT_REQUEST_INTERVAL_TIMES_MS
+    // is 333 ms (frameworks/base master); keep a margin so two captures never
+    // land closer than 400 ms. System error code 3 backs the interval off.
+    private static final long CAPTURE_MIN_GAP_MS = 400;
+    // Long-press watchdog: read the screen every 500 ms. A readable-but-absent
+    // result (or a moved capsule) must repeat 3 times and span >= 1 s before the
+    // finger lifts. Unreadable captures never count as absence; error 3 doubles
+    // the interval (500 -> 1000 -> 2000 -> 3000 max). 5 s without a single
+    // readable capture ends the hold so a broken capture path cannot hold A forever.
+    private static final long CONTEXT_HOLD_POLL_MS = 500, CONTEXT_HOLD_MAX_INTERVAL_MS = 3000;
+    private static final int CONTEXT_HOLD_MISS_NEEDED = 3;
+    private static final long CONTEXT_HOLD_MISS_SPAN_MS = 1000, CONTEXT_HOLD_UNREADABLE_LIMIT_MS = 5000;
+    private static final float CONTEXT_HOLD_TOLERANCE = 0.035f;
+    private int contextHoldMisses;
+    private long contextHoldFirstMissAt, contextHoldUnreadableSince;
+    private long contextHoldIntervalMs = CONTEXT_HOLD_POLL_MS;
+    private long lastCaptureAtMs = Long.MIN_VALUE / 4;
+    private final Runnable contextHoldWatch = this::inspectContextHold;
+    private final Runnable closeUiDelay = this::fireCloseUiCheckWhenDue;
+    private long dialogDeadline, dialogMoveAt;
+    private final DialogChoices.Row[] dialogRowData = new DialogChoices.Row[DIALOG_MAX_ROWS];
+    private PadState.ActionFrame replayFrame;
+    private final Runnable dialogPoll = this::inspectDialog;
 
     GameTouchController(AccessibilityService service, Handler handler, PadState state) {
+        this(service, handler, state, (action, result) -> result.accept(null));
+    }
+
+    GameTouchController(AccessibilityService service, Handler handler, PadState state,
+                        PromptCapture promptCapture) {
         this.service = service;
         this.handler = handler;
         this.state = state;
+        this.promptCapture = promptCapture;
         overlay = new MenuOverlay(service);
     }
 
@@ -98,9 +159,47 @@ final class GameTouchController {
     }
 
     void update(PadState.ActionFrame frame, boolean latest) {
+        if (replayPending) {
+            // The A press that asked "dialogue or world?" turned out to be a
+            // world press: run it now, through the ordinary prompt path.
+            replayPending = false;
+            PadState.ActionFrame replay = replayFrame;
+            replayFrame = null;
+            if (replay != null) frame = replay;
+        }
         float[] currentAxes = state.movementAxes();
-        if (updatePointer(frame, latest)) return;
+        boolean vaultDown = frame.heldActions.contains(VAULT);
+        boolean vaultEdge = (vaultDown && !vaultHeld) || frame.tappedActions.contains(VAULT);
+        vaultHeld = vaultDown;
+        boolean interactDown = frame.heldActions.contains(INTERACT);
+        boolean interactEdge = (interactDown && !interactHeld) || frame.tappedActions.contains(INTERACT);
+        interactHeld = interactDown;
+        if (tabletLayout && updateDialog(frame, latest)) {
+            cancelPrompt();
+            cancelMap();
+            return;
+        }
+        if (updatePointer(frame, latest)) {
+            cancelPrompt();
+            cancelMap();
+            return;
+        }
         boolean menuCapture = updateToolMenu(frame, currentAxes);
+        if (tabletLayout && updateMap(frame, currentAxes, menuCapture)) return;
+        if (menuCapture || frame.heldActions.contains("tool_wheel")
+                || frame.heldActions.contains(ToolAim.ACTION)
+                || (vaultDown || vaultEdge) && (interactDown || interactEdge)
+                || frame.tappedActions.stream().anyMatch(action -> !VAULT.equals(action) && !INTERACT.equals(action))) {
+            cancelPrompt();
+        } else if (tabletLayout && !open.containsKey(ToolAim.ACTION)) {
+            if (interactEdge) {
+                // A first asks whether a dialogue choice list is on screen; the
+                // ordinary interaction prompt only runs if there is none.
+                if (!checkDialogStart(SystemClock.uptimeMillis(), INTERACT)) checkPrompt(INTERACT);
+            } else if (vaultEdge) {
+                checkPrompt(VAULT);
+            }
+        }
         if (menuCapture) {
             frame = new PadState.ActionFrame(java.util.Collections.emptySet(),
                     java.util.Collections.emptySet(), java.util.Collections.emptySet());
@@ -134,10 +233,24 @@ final class GameTouchController {
             PadState.ActionSpec spec = state.getActionSpec(action);
             if (spec != null) held.put(action, actionPoint(spec));
         }
+        // A verified tablet capsule stays pressed for as long as A is held, so
+        // buttons with a long-press action (e.g. hold-harvest) work; release
+        // lifts the finger at the same point.
+        if (contextHoldActive && contextHoldPoint != null && frame.heldActions.contains(INTERACT)) {
+            held.put(INTERACT, contextHoldPoint);
+        } else if (contextHoldActive) {
+            cancelContextHold("player");
+        }
         for (String action : frame.tappedActions) {
             if (ToolAim.ACTION.equals(action) && (wasAiming || toolWasBlocked || toolAim.blocksTool())) continue;
             if (tabletLayout && "stow_tool".equals(action)
                     && (wasAiming || open.containsKey(ToolAim.ACTION) || frame.heldActions.contains(ToolAim.ACTION))) continue;
+            if (tabletLayout && "close_ui".equals(action)) {
+                // B on the tablet: only tap the close spot when something is
+                // open. In the plain world that spot lands on the bag button.
+                checkCloseUi();
+                continue;
+            }
             enqueueTap(state.getActionSpec(action));
         }
         axes = menuCapture ? new float[4] : currentAxes;
@@ -148,6 +261,227 @@ final class GameTouchController {
             if (feedback) state.requestButtonFeedback();
             feedback = false;
         }
+    }
+
+    /** Single entry point for screenshots: records when the last capture was issued. */
+    private void issueCapture(String action, java.util.function.Consumer<VaultPrompt.Match> result) {
+        lastCaptureAtMs = SystemClock.uptimeMillis();
+        promptCapture.capture(action, result);
+    }
+
+    private void checkPrompt(String action) {
+        if (promptChecking || promptExpires != 0 || !state.canDispatchGestures() || bounds.isEmpty()) return;
+        promptChecking = true;
+        int request = ++promptRequest;
+        long started = SystemClock.uptimeMillis();
+        state.traceInput(action + "-check", 0);
+        issueCapture(action, match -> {
+            if (request != promptRequest) return;
+            promptChecking = false;
+            long elapsed = SystemClock.uptimeMillis() - started;
+            String label = VaultPrompt.Match.unreadable(match) ? "unreadable"
+                    : match == null ? "absent" : "matched";
+            state.traceInput(action + "-check-" + label + " " + elapsed + "ms", 0);
+            if (match == null || VaultPrompt.Match.unreadable(match) || elapsed > PROMPT_MAX_AGE_MS
+                    || !state.canDispatchGestures()
+                    || taps.size() >= GestureDescription.getMaxStrokeCount()) return;
+            promptExpires = started + PROMPT_MAX_AGE_MS;
+            if (INTERACT.equals(action) && interactHeld) {
+                // A is still held on the verified capsule: hold the touch down
+                // at that point until A is released (long-press buttons work).
+                PointF point = rounded(bounds.left + match.x * bounds.width(),
+                        bounds.top + match.y * bounds.height());
+                promptExpires = 0;
+                contextHoldActive = true;
+                contextHoldPoint = point;
+                contextHoldChecking = false;
+                contextHoldMisses = 0;
+                contextHoldFirstMissAt = 0;
+                contextHoldUnreadableSince = 0;
+                contextHoldIntervalMs = CONTEXT_HOLD_POLL_MS;
+                held.put(INTERACT, point);
+                state.traceInput("interact-hold " + Math.round(point.x) + "," + Math.round(point.y), 0);
+                dispatchNext();
+                scheduleContextHoldCheck();
+                return;
+            }
+            enqueueTap(menuTap(VERIFIED_PREFIX + action, match.x, match.y));
+            dispatchNext();
+        });
+    }
+
+    /**
+     * Tablet A press (0.4.0 single-capture upgrade):
+     * Issues ONE `"a_press"` screenshot that runs DialogChoices and
+     * InteractPrompt back-to-back on the same in-memory frame buffer,
+     * eliminating the 0.3.29 double-capture error-code-3 bug.
+     */
+    private boolean checkDialogStart(long started, String replayAction) {
+        if (dialogCheckInFlight || dialogDrain || !state.canDispatchGestures() || bounds.isEmpty()) return false;
+        if (promptChecking || promptExpires != 0) return false;
+        dialogCheckInFlight = true;
+        dialogDeadline = started + DIALOG_TIMEOUT_MS;
+        int request = ++dialogRequest;
+        state.traceInput("a-press-check", 0);
+        issueCapture("a_press", match -> {
+            if (request != dialogRequest) return;
+            dialogCheckInFlight = false;
+            if (!state.canDispatchGestures()) return;
+            if (VaultPrompt.Match.unreadable(match)) {
+                state.traceInput(match == VaultPrompt.Match.RATE_LIMITED
+                        ? "a-press-rate-limited" : "a-press-unreadable", 0);
+                return;
+            }
+            if (match instanceof DialogChoices.Match) {
+                DialogChoices.Match dialog = (DialogChoices.Match) match;
+                if (dialog.size() > 0) {
+                    openDialog(dialog);
+                    return;
+                }
+                if (SystemClock.uptimeMillis() - started > PROMPT_MAX_AGE_MS) return;
+                if (dialog.continueMarker) {
+                    state.traceInput("dialog-continue", 0);
+                    promptExpires = SystemClock.uptimeMillis() + PROMPT_MAX_AGE_MS;
+                    enqueueTap(menuTap(VERIFIED_PREFIX + "dialog_continue", dialog.markerX, dialog.markerY));
+                    dispatchNext();
+                    return;
+                }
+            }
+            long elapsed = SystemClock.uptimeMillis() - started;
+            if (match == null || elapsed > PROMPT_MAX_AGE_MS
+                    || taps.size() >= GestureDescription.getMaxStrokeCount()) {
+                state.traceInput("interact-check-absent " + elapsed + "ms", 0);
+                return;
+            }
+            state.traceInput("interact-check-matched " + elapsed + "ms", 0);
+            if (INTERACT.equals(replayAction) && interactHeld) {
+                PointF point = rounded(bounds.left + match.x * bounds.width(),
+                        bounds.top + match.y * bounds.height());
+                promptExpires = 0;
+                contextHoldActive = true;
+                contextHoldPoint = point;
+                contextHoldChecking = false;
+                contextHoldMisses = 0;
+                contextHoldFirstMissAt = 0;
+                contextHoldUnreadableSince = 0;
+                contextHoldIntervalMs = CONTEXT_HOLD_POLL_MS;
+                held.put(INTERACT, point);
+                state.traceInput("interact-hold " + Math.round(point.x) + "," + Math.round(point.y), 0);
+                dispatchNext();
+                scheduleContextHoldCheck();
+                return;
+            }
+            promptExpires = started + PROMPT_MAX_AGE_MS;
+            enqueueTap(menuTap(VERIFIED_PREFIX + replayAction, match.x, match.y));
+            dispatchNext();
+        });
+        return true;
+    }
+
+    private void cancelPrompt() {
+        if (promptChecking) {
+            promptRequest++;
+            promptChecking = false;
+        }
+        if (promptExpires != 0) {
+            promptExpires = 0;
+            taps.removeIf(tap -> tap.id.startsWith(VERIFIED_PREFIX));
+        }
+    }
+
+    private boolean updateMap(PadState.ActionFrame frame, float[] currentAxes, boolean menuCapture) {
+        String requested = frame.tappedActions.size() == 1 ? frame.tappedActions.iterator().next() : "";
+        boolean phoneKey = TabletMapScreen.supports(requested);
+        boolean back = frame.tappedActions.contains("close_ui");
+        boolean idle = !menuCapture && centered(currentAxes) && frame.heldActions.isEmpty();
+        if (mapDeadline != 0) {
+            if (idle && back && MAP.equals(phoneApp)) {
+                if (!mapClosing) {
+                    mapClosing = true;
+                    mapDeadline = SystemClock.uptimeMillis() + MAP_TIMEOUT_MS;
+                }
+                return true;
+            }
+            if (idle && (frame.tappedActions.isEmpty() || requested.equals(phoneApp))) return true;
+            cancelMap();
+        }
+        if (!idle || (!phoneKey && !frame.activeModifiers.isEmpty())
+                || frame.tappedActions.size() != 1 || hasPendingGesture() || !taps.isEmpty()
+                || !state.canDispatchGestures()) return false;
+        if (!phoneKey && !(back && shortcutMapOpen)) return false;
+        cancelPrompt();
+        mapClosing = back;
+        phoneApp = back ? MAP : requested;
+        mapTappedPhone = mapTappedIcon = mapTappedClose = false;
+        mapScrolls = 0;
+        mapDeadline = SystemClock.uptimeMillis() + MAP_TIMEOUT_MS;
+        inspectMap();
+        return true;
+    }
+
+    private void inspectMap() {
+        if (mapDeadline == 0 || SystemClock.uptimeMillis() >= mapDeadline
+                || !state.canDispatchGestures()) {
+            cancelMap();
+            return;
+        }
+        int request = ++mapRequest;
+        issueCapture(phoneApp, match -> {
+            if (request != mapRequest) return;
+            if (SystemClock.uptimeMillis() >= mapDeadline || !state.canDispatchGestures()) {
+                cancelMap();
+                return;
+            }
+            if (match instanceof TabletMapScreen.Target) applyMap((TabletMapScreen.Target) match);
+            else if (mapTappedPhone || mapTappedIcon || mapClosing) handler.postDelayed(mapPoll, MAP_SETTLE_MS);
+            else cancelMap();
+        });
+    }
+
+    private void applyMap(TabletMapScreen.Target target) {
+        if (mapClosing) {
+            if (target.view == TabletMapScreen.View.MAP && !mapTappedClose) {
+                mapTappedClose = true;
+                mapGesture(point(target.x, target.y), null);
+            } else if (target.view == TabletMapScreen.View.PHONE && (!mapTappedIcon || mapTappedClose)) {
+                shortcutMapOpen = false;
+                mapGesture(point(.06133f, .1375f), null);
+                cancelMap();
+            } else if (target.view == TabletMapScreen.View.WORLD) {
+                shortcutMapOpen = false;
+                cancelMap();
+            } else handler.postDelayed(mapPoll, MAP_SETTLE_MS);
+        } else if (target.view == TabletMapScreen.View.MAP) {
+            shortcutMapOpen = MAP.equals(phoneApp);
+            cancelMap();
+        } else if (target.view == TabletMapScreen.View.WORLD && !mapTappedPhone && !mapTappedIcon) {
+            mapTappedPhone = true;
+            mapGesture(point(target.x, target.y), null);
+        } else if (target.view == TabletMapScreen.View.PHONE && !mapTappedIcon) {
+            if (target.appIcon) {
+                mapTappedIcon = true;
+                mapGesture(point(target.x, target.y), null);
+                if (!MAP.equals(phoneApp)) cancelMap();
+            } else if (mapScrolls++ < 2) {
+                PointF lower = point(.256f, .68125f), upper = point(.256f, .25625f);
+                if ("memo".equals(phoneApp)) mapGesture(point(.256f, .34f), lower);
+                else mapGesture(lower, upper);
+            } else cancelMap();
+        } else handler.postDelayed(mapPoll, MAP_SETTLE_MS);
+    }
+
+    private void mapGesture(PointF from, PointF to) {
+        state.traceInput(phoneApp + (to == null ? "-shortcut-tap" : "-shortcut-scroll"), 0);
+        int request = mapRequest;
+        dispatchSingleTouch(from, to == null ? from : to, to == null ? TAP_SEGMENT_MS : 280, () -> {
+            if (request == mapRequest) handler.postDelayed(mapPoll, MAP_SETTLE_MS);
+        });
+    }
+
+    private void cancelMap() {
+        mapRequest++;
+        mapDeadline = 0;
+        handler.removeCallbacks(mapPoll);
     }
 
     private boolean updatePointer(PadState.ActionFrame frame, boolean latest) {
@@ -365,6 +699,15 @@ final class GameTouchController {
     }
 
     void release() {
+        cancelMap();
+        shortcutMapOpen = false;
+        cancelPrompt();
+        resetDialog(false);
+        replayPending = false;
+        replayFrame = null;
+        cancelContextHold("focus-release");
+        cancelCloseUiCheck();
+        vaultHeld = interactHeld = false;
         cancelRestart();
         endPointer();
         resetToolMenu();
@@ -398,6 +741,7 @@ final class GameTouchController {
         if (inFlight) return;
 
         boolean allowed = state.canDispatchGestures() && !bounds.isEmpty();
+        if (promptExpires != 0 && (!allowed || SystemClock.uptimeMillis() > promptExpires)) cancelPrompt();
         if (allowed && pointerActive && open.isEmpty() && (pointerSwipe != null || pointerTap != null)) {
             dispatchPointer();
             return;
@@ -511,6 +855,7 @@ final class GameTouchController {
         while (allowed && strokes < max && !taps.isEmpty()) {
             if (open.containsKey(taps.peek().id) || !tappedThisSegment.add(taps.peek().id)) break;
             PadState.ActionSpec tap = taps.remove();
+            if (tap.id.startsWith(VERIFIED_PREFIX)) promptExpires = 0;
             if (MENU_OPEN.equals(tap.id)) {
                 menuReadyAt = SystemClock.uptimeMillis() + MENU_READY_MS;
                 handler.removeCallbacks(toolGuide);
@@ -557,24 +902,30 @@ final class GameTouchController {
     }
 
     private void dispatchPointer() {
-        Path path;
+        PointF start, end;
         int duration;
         if (pointerSwipe != null) {
             MenuNavigation.Swipe swipe = pointerSwipe;
-            path = path(new PointF(swipe.x, swipe.y), new PointF(swipe.endX, swipe.endY));
+            start = new PointF(swipe.x, swipe.y);
+            end = new PointF(swipe.endX, swipe.endY);
             duration = 250;
         } else {
-            path = path(pointerTap, pointerTap);
+            start = end = pointerTap;
             duration = TAP_SEGMENT_MS;
         }
         pointerSwipe = null;
         pointerTap = null;
+        dispatchSingleTouch(start, end, duration, () -> {});
+    }
+
+    private void dispatchSingleTouch(PointF start, PointF end, int duration, Runnable done) {
         inFlight = true;
         GestureDescription gesture = new GestureDescription.Builder().addStroke(
-                new GestureDescription.StrokeDescription(path, 0, duration)).build();
+                new GestureDescription.StrokeDescription(path(start, end), 0, duration)).build();
         if (!service.dispatchGesture(gesture, new AccessibilityService.GestureResultCallback() {
             @Override public void onCompleted(GestureDescription gesture) {
                 inFlight = false;
+                done.run();
                 dispatchNext();
                 if (!hasPendingGesture()) PetitPadAccessibilityService.refreshRoutingIfRunning();
             }
@@ -583,7 +934,13 @@ final class GameTouchController {
     }
 
     private void abort() {
+        cancelMap();
         cancelRestart();
+        resetDialog(false);
+        replayPending = false;
+        replayFrame = null;
+        cancelContextHold("focus-release");
+        cancelCloseUiCheck();
         endPointer();
         resetToolMenu();
         toolAim.interrupt();
@@ -666,5 +1023,414 @@ final class GameTouchController {
         path.moveTo(start.x, start.y);
         if (!start.equals(end)) path.lineTo(end.x, end.y);
         return path;
+    }
+
+    // ---------------------------------------------------------------------
+    // NPC dialogue choices (tablet).
+    // ---------------------------------------------------------------------
+
+    /**
+     * Owns the controller while a dialogue choice list is visible. Returns true
+     * when the frame was consumed here (the caller must not also run the
+     * pointer, tool-list, map shortcut or ordinary prompt paths).
+     */
+    private boolean updateDialog(PadState.ActionFrame frame, boolean latest) {
+        if (!tabletLayout || bounds.isEmpty() || !state.canDispatchGestures()) {
+            if (dialogActive || dialogPending || dialogDrain) resetDialog(false);
+            return false;
+        }
+        // A is a hold-mode action: it reports in heldActions, so its press
+        // edge has to be told apart from a still-held press.
+        boolean confirmHeld = frame.heldActions.contains(INTERACT);
+        if (contextHoldActive && !confirmHeld) {
+            // The key was let go while the dialogue path owned the frame.
+            cancelContextHold("player");
+        }
+        boolean confirmEdge = frame.tappedActions.contains(INTERACT)
+                || (confirmHeld && !dialogConfirmHeld);
+        dialogConfirmHeld = confirmHeld;
+        boolean escape = frame.tappedActions.contains("close_ui");
+        long now = SystemClock.uptimeMillis();
+
+        if (dialogActive) {
+            // A choice list is on screen. Swallow everything except moving,
+            // confirming and leaving; world keys must not fire here.
+            if (escape || now > dialogDeadline) {
+                resetDialog(escape);
+                return true;
+            }
+            if (dialogSelected < 0) dialogSelected = 0;
+            float[] menu = state.menuAxes();
+            float ly = menu[1];
+            // D-pad up/down resolve to their bound actions (map / meal by
+            // default; custom bindings follow the user's own keys). Raw button
+            // names are also accepted for frames built directly.
+            boolean up = frame.tappedActions.contains("map") || frame.heldActions.contains("map")
+                    || frame.tappedActions.contains("dpad_up") || frame.heldActions.contains("dpad_up");
+            boolean down = frame.tappedActions.contains("meal") || frame.heldActions.contains("meal")
+                    || frame.tappedActions.contains("dpad_down") || frame.heldActions.contains("dpad_down");
+            int move = 0;
+            if (Math.abs(ly) < 0.20f) {
+                dialogStickHeld = false;
+                dialogMoveAt = 0;
+            }
+            if (Math.abs(ly) >= 0.55f && Math.abs(ly) >= Math.abs(menu[0])) {
+                if (!dialogStickHeld && now >= dialogMoveAt) {
+                    move = ly > 0 ? 1 : -1;
+                    dialogStickHeld = true;
+                    dialogMoveAt = now + DIALOG_STICK_MS;
+                }
+            }
+            if (up && !down) move = -1;
+            else if (down && !up) move = 1;
+            if (move != 0) {
+                dialogSelected = Math.max(0, Math.min(dialogRows - 1, dialogSelected + move));
+                showDialogRing();
+                state.traceInput("dialog-move " + dialogSelected, 0);
+            }
+            if (confirmEdge) {
+                state.traceInput("dialog-confirm " + dialogSelected, 0);
+                dialogConfirm(latest);
+            }
+            return true;
+        }
+
+        if (dialogPending) {
+            // The A press that started the screenshot check: hold the frame
+            // here until the answer arrives, then either open the chooser or
+            // let the ordinary prompt path handle that same press.
+            return true;
+        }
+        if (dialogDrain) {
+            if (frame.heldActions.isEmpty() && frame.tappedActions.isEmpty()
+                    && frame.activeModifiers.isEmpty()) {
+                dialogDrain = false;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private void dialogConfirm(boolean latest) {
+        int row = Math.max(0, Math.min(dialogRows - 1, dialogSelected));
+        DialogChoices.Row data = dialogRowData[row];
+        if (data == null) return;
+        PointF point = rounded(bounds.left + data.x * bounds.width(), bounds.top + data.y * bounds.height());
+        state.traceInput("dialog-tap " + row + " " + Math.round(point.x) + "," + Math.round(point.y), 0);
+        enqueueTap(new PadState.ActionSpec(DIALOG_TAP_PREFIX + row, DIALOG_TAP_PREFIX + row,
+                "menu", "", "", "tap", "", point.x / bounds.width(), point.y / bounds.height()));
+        dialogDeadline = SystemClock.uptimeMillis() + DIALOG_TIMEOUT_MS;
+        // Quick re-read after a confirm: the list may shrink or go away.
+        handler.removeCallbacks(dialogPoll);
+        handler.postDelayed(dialogPoll, DIALOG_REVERIFY_MS);
+        // Move the selection ring down to where the next choice will appear.
+        if (dialogRows > 1 && dialogSelected < dialogRows - 1) {
+            dialogSelected++;
+            showDialogRing();
+        }
+        if (latest) dispatchNext();
+    }
+
+    private void openDialog(DialogChoices.Match match) {
+        // A held capsule touch from the world must not linger into the list.
+        cancelContextHold("dialog-open");
+        dialogRows = Math.min(DIALOG_MAX_ROWS, match.size());
+        for (int i = 0; i < dialogRows; i++) {
+            DialogChoices.Row row = match.rows.get(i);
+            dialogRowData[i] = row;
+        }
+        dialogActive = true;
+        dialogSelected = 0;
+        dialogStickHeld = false;
+        // The press that opened the list must not confirm it: if A is still
+        // down, wait for its release; if it was already let go, arm at once.
+        dialogConfirmHeld = !state.buttonsNeutral();
+        dialogMoveAt = 0;
+        dialogDeadline = SystemClock.uptimeMillis() + DIALOG_TIMEOUT_MS;
+        showDialogRing();
+        state.traceInput("dialog-open rows=" + dialogRows, 0);
+        handler.removeCallbacks(dialogPoll);
+        handler.postDelayed(dialogPoll, DIALOG_POLL_MS);
+    }
+
+    /**
+     * Re-reads the screen while the chooser is up. If the choice list is still
+     * there the ring is realigned to the current rows; if the game has moved
+     * on (plain dialogue or back to the world), the chooser lets go at once so
+     * every key works normally again.
+     */
+    private void inspectDialog() {
+        if (!dialogActive || dialogInspecting || !state.canDispatchGestures()) return;
+        dialogInspecting = true;
+        int request = ++dialogRequest;
+        issueCapture(DIALOG_ACTION, match -> {
+            if (request != dialogRequest) return;
+            dialogInspecting = false;
+            if (!dialogActive || !state.canDispatchGestures()) return;
+            DialogChoices.Match dialog = match instanceof DialogChoices.Match
+                    ? (DialogChoices.Match) match : null;
+            if (dialog != null && dialog.size() > 0) {
+                dialogRows = Math.min(DIALOG_MAX_ROWS, dialog.size());
+                for (int i = 0; i < dialogRows; i++) {
+                    DialogChoices.Row row = dialog.rows.get(i);
+                    dialogRowData[i] = row;
+                }
+                if (dialogSelected < 0) dialogSelected = 0;
+                if (dialogSelected >= dialogRows) dialogSelected = dialogRows - 1;
+                showDialogRing();
+                dialogDeadline = SystemClock.uptimeMillis() + DIALOG_TIMEOUT_MS;
+                handler.removeCallbacks(dialogPoll);
+                handler.postDelayed(dialogPoll, DIALOG_POLL_MS);
+                return;
+            }
+            // Choice list is gone: release right away.
+            resetDialog(false);
+        });
+    }
+
+    private void showDialogRing() {
+        DialogChoices.Row row = dialogSelected >= 0 && dialogSelected < dialogRows
+                ? dialogRowData[dialogSelected] : null;
+        if (!dialogActive || row == null) {
+            overlay.hide();
+            return;
+        }
+        float sx = bounds.width() / 2560f, sy = bounds.height() / 1600f;
+        int left = bounds.left + Math.round(row.left * sx);
+        int right = bounds.left + Math.round(row.right * sx);
+        int top = bounds.top + Math.round(row.top * sy);
+        int bottom = bounds.top + Math.round(row.bottom * sy);
+        overlay.dialog(bounds, left, top, right, bottom);
+    }
+
+    private void resetDialog(boolean userClosed) {
+        dialogActive = dialogPending = false;
+        dialogInspecting = false;
+        dialogStickHeld = false;
+        dialogSelected = -1;
+        dialogRows = 0;
+        dialogDeadline = 0;
+        dialogDrain = userClosed;
+        dialogConfirmHeld = false;
+        dialogRequest++;
+        handler.removeCallbacks(dialogPoll);
+        overlay.hide();
+    }
+
+    private void cancelDialogCheck() {
+        dialogPending = false;
+        dialogRequest++;
+    }
+
+    // ---------------------------------------------------------------------
+    // Tablet interaction long-press watchdog and world close-UI guard.
+    // ---------------------------------------------------------------------
+
+    private void scheduleContextHoldCheck() {
+        handler.removeCallbacks(contextHoldWatch);
+        handler.postDelayed(contextHoldWatch, contextHoldIntervalMs);
+    }
+
+    private void cancelContextHold(String reason) {
+        boolean wasActive = contextHoldActive;
+        contextHoldActive = false;
+        contextHoldPoint = null;
+        contextHoldChecking = false;
+        contextHoldRequest++;
+        contextHoldMisses = 0;
+        contextHoldFirstMissAt = 0;
+        contextHoldUnreadableSince = 0;
+        contextHoldIntervalMs = CONTEXT_HOLD_POLL_MS;
+        handler.removeCallbacks(contextHoldWatch);
+        held.remove(INTERACT);
+        if (wasActive) state.traceInput("interact-hold-release " + reason, 0);
+    }
+
+    /**
+     * While A keeps a verified capsule pressed, re-read the screen every 500 ms
+     * (never closer than 400 ms since the last capture):
+     *   - capture failed / rate limited: NOT "capsule gone"; just re-arm, with
+     *     a longer interval on error 3 and a 5 s cap of unreadable results;
+     *   - readable with the capsule still there (within tolerance): reset streak;
+     *   - readable without the capsule (or at another spot): count one miss;
+     *     lift only after 3 such misses spanning at least 1 s.
+     */
+    private void inspectContextHold() {
+        if (!contextHoldActive || contextHoldPoint == null || bounds.isEmpty()) return;
+        if (!state.canDispatchGestures()) {
+            endContextHold("focus-release");
+            return;
+        }
+        if (contextHoldChecking) return;
+        long now = SystemClock.uptimeMillis();
+        long wait = lastCaptureAtMs + CAPTURE_MIN_GAP_MS - now;
+        if (wait > 0) {
+            handler.removeCallbacks(contextHoldWatch);
+            handler.postDelayed(contextHoldWatch, wait);
+            return;
+        }
+        contextHoldChecking = true;
+        int request = ++contextHoldRequest;
+        issueCapture(INTERACT, match -> {
+            if (request != contextHoldRequest) return;
+            contextHoldChecking = false;
+            if (!contextHoldActive || contextHoldPoint == null) return;
+            long at = SystemClock.uptimeMillis();
+            if (!state.canDispatchGestures()) {
+                endContextHold("focus-release");
+                return;
+            }
+            int outcome;
+            if (match == VaultPrompt.Match.RATE_LIMITED) {
+                outcome = NativeCore.WATCHDOG_RATE_LIMITED;
+            } else if (VaultPrompt.Match.unreadable(match)) {
+                outcome = NativeCore.WATCHDOG_UNREADABLE;
+            } else if (match == null) {
+                outcome = NativeCore.WATCHDOG_ABSENT;
+            } else {
+                float onX = (contextHoldPoint.x - bounds.left) / bounds.width();
+                float onY = (contextHoldPoint.y - bounds.top) / bounds.height();
+                boolean near = Math.abs(match.x - onX) <= CONTEXT_HOLD_TOLERANCE
+                        && Math.abs(match.y - onY) <= CONTEXT_HOLD_TOLERANCE;
+                outcome = near ? NativeCore.WATCHDOG_PRESENT : NativeCore.WATCHDOG_MOVED;
+            }
+            if (NativeCore.isLoaded()) {
+                float onX = (contextHoldPoint.x - bounds.left) / bounds.width();
+                float onY = (contextHoldPoint.y - bounds.top) / bounds.height();
+                long[] d = NativeCore.watchdogEval(true, onX, onY, contextHoldMisses,
+                        contextHoldFirstMissAt, contextHoldUnreadableSince, contextHoldIntervalMs,
+                        outcome, at);
+                if (d != null && d.length >= 6) {
+                    contextHoldIntervalMs = d[1];
+                    contextHoldMisses = (int) d[2];
+                    contextHoldFirstMissAt = d[4];
+                    contextHoldUnreadableSince = d[5];
+                    if (outcome == NativeCore.WATCHDOG_RATE_LIMITED) {
+                        state.traceInput("interact-hold-rate-limited interval=" + contextHoldIntervalMs, 0);
+                    }
+                    if (d[0] != 0) {
+                        String reason = d[0] == 4 ? "capsule-moved"
+                                : d[0] == 3 ? "capsule-gone" : "unreadable-timeout";
+                        endContextHold(reason);
+                        return;
+                    }
+                    scheduleContextHoldCheck();
+                    return;
+                }
+            }
+            if (VaultPrompt.Match.unreadable(match)) {
+                if (match == VaultPrompt.Match.RATE_LIMITED) {
+                    contextHoldIntervalMs = Math.min(CONTEXT_HOLD_MAX_INTERVAL_MS,
+                            Math.max(800, contextHoldIntervalMs * 2));
+                    state.traceInput("interact-hold-rate-limited interval=" + contextHoldIntervalMs, 0);
+                }
+                if (contextHoldUnreadableSince == 0) contextHoldUnreadableSince = at;
+                if (at - contextHoldUnreadableSince >= CONTEXT_HOLD_UNREADABLE_LIMIT_MS) {
+                    endContextHold("unreadable-timeout");
+                    return;
+                }
+                scheduleContextHoldCheck();
+                return;
+            }
+            contextHoldUnreadableSince = 0;
+            contextHoldIntervalMs = CONTEXT_HOLD_POLL_MS;
+            float onX = (contextHoldPoint.x - bounds.left) / bounds.width();
+            float onY = (contextHoldPoint.y - bounds.top) / bounds.height();
+            boolean present = match != null
+                    && Math.abs(match.x - onX) <= CONTEXT_HOLD_TOLERANCE
+                    && Math.abs(match.y - onY) <= CONTEXT_HOLD_TOLERANCE;
+            if (present) {
+                contextHoldMisses = 0;
+                contextHoldFirstMissAt = 0;
+                scheduleContextHoldCheck();
+                return;
+            }
+            boolean moved = match != null;
+            if (contextHoldMisses == 0) contextHoldFirstMissAt = at;
+            contextHoldMisses++;
+            if (contextHoldMisses >= CONTEXT_HOLD_MISS_NEEDED
+                    && at - contextHoldFirstMissAt >= CONTEXT_HOLD_MISS_SPAN_MS) {
+                endContextHold(moved ? "capsule-moved" : "capsule-gone");
+                return;
+            }
+            scheduleContextHoldCheck();
+        });
+    }
+
+    private void endContextHold(String reason) {
+        cancelContextHold(reason);
+        dispatchNext();
+    }
+
+    private void cancelCloseUiCheck() {
+        closeUiChecking = false;
+        closeUiRequest++;
+        handler.removeCallbacks(closeUiDelay);
+    }
+
+    private void fireCloseUiCheckWhenDue() {
+        if (!closeUiChecking) return;
+        fireCloseUiCheck(closeUiRequest);
+    }
+
+    /**
+     * B / close_ui on the tablet: take a screenshot first and drop the tap
+     * when the game is showing the plain world HUD (nothing to close). The
+     * old blind tap at the close spot hit the bag icon there.
+     *
+     * If the screen cannot be read (capture failure, error 3, exception, size
+     * mismatch) the old behaviour is kept: the close spot is tapped, because
+     * assuming "world" on a failed read could swallow a real close. To avoid
+     * hitting the system screenshot interval the capture waits until at least
+     * CAPTURE_MIN_GAP_MS has passed since the previous capture.
+     */
+    private void checkCloseUi() {
+        if (closeUiChecking || !state.canDispatchGestures() || bounds.isEmpty()) return;
+        closeUiChecking = true;
+        int request = ++closeUiRequest;
+        long wait = lastCaptureAtMs + CAPTURE_MIN_GAP_MS - SystemClock.uptimeMillis();
+        if (wait > 0) {
+            handler.removeCallbacks(closeUiDelay);
+            handler.postDelayed(closeUiDelay, wait);
+        } else {
+            fireCloseUiCheck(request);
+        }
+    }
+
+    private void fireCloseUiCheck(int request) {
+        if (request != closeUiRequest || !closeUiChecking) return;
+        if (!state.canDispatchGestures()) {
+            closeUiChecking = false;
+            closeUiRequest++;
+            return;
+        }
+        state.traceInput("close-ui-check", 0);
+        issueCapture("close_ui_smart", match -> {
+            if (request != closeUiRequest) return;
+            closeUiChecking = false;
+            if (!state.canDispatchGestures()) return;
+            if (match instanceof TabletMapScreen.Target) {
+                TabletMapScreen.Target target = (TabletMapScreen.Target) match;
+                if (target.view == TabletMapScreen.View.WORLD) {
+                    state.traceInput("close-ui-world-skip", 0);
+                    return;
+                }
+                if (target.view == TabletMapScreen.View.PHONE) {
+                    state.traceInput("close-ui-phone-tap", 0);
+                    enqueueTap(menuTap(VERIFIED_PREFIX + "phone_close", 157f / 2560f, 220f / 1600f));
+                    dispatchNext();
+                    return;
+                }
+                if (target.view == TabletMapScreen.View.MAP) {
+                    state.traceInput("close-ui-map-tap", 0);
+                    enqueueTap(menuTap(VERIFIED_PREFIX + "map_close", 2427f / 2560f, 91f / 1600f));
+                    dispatchNext();
+                    return;
+                }
+            }
+            if (VaultPrompt.Match.unreadable(match)) state.traceInput("close-ui-unreadable-tap", 0);
+            enqueueTap(state.getActionSpec("close_ui"));
+            dispatchNext();
+        });
     }
 }

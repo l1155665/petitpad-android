@@ -113,12 +113,20 @@
   <!-- 中栏主舞台 -->
   <main class="canvas">
     <header class="float-top">
-      <button type="button" class="float-pill" id="tag" title="点击恢复自动识别模式">
-        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2" fill="currentColor" stroke="none"/>
-        </svg>
-        <span id="tagText">等待手柄</span>
-      </button>
+      <div class="float-top-left">
+        <button type="button" class="float-pill android-home-pill" id="androidBackHome" hidden title="返回 PetitPad 首页仪表盘">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.5 4.5 7 10l5.5 5.5"/>
+          </svg>
+          <span>返回首页</span>
+        </button>
+        <button type="button" class="float-pill" id="tag" title="点击恢复自动识别模式">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2" fill="currentColor" stroke="none"/>
+          </svg>
+          <span id="tagText">等待手柄</span>
+        </button>
+      </div>
 
       <div class="center-stamp" id="stampText">PetitPad · 星布谷地 30 项映射 · 120 Hz</div>
 
@@ -570,6 +578,7 @@
             <div class="proto-row"><span>手柄数据帧</span><code id="diagFrames">等待设备</code></div>
             <div class="proto-row"><span>运行权限</span><code id="diagAdmin">普通权限</code></div>
             <div class="proto-row"><span>输入送达 (UIPI)</span><code id="diagSend">就绪</code></div>
+            <div class="proto-row" id="diagNativeRow" hidden><span>原生引擎</span><code id="diagNative">检测中…</code></div>
           </div>
 
           <details class="fold-note">

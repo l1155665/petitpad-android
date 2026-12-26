@@ -1,5 +1,6 @@
-﻿param(
-    [string]$OutputDirectory
+param(
+    [string]$OutputDirectory,
+    [switch]$SkipRustBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,7 +42,7 @@ if ($JavacCmd) {
 } else {
     $JdkDir = Get-ChildItem -Directory "C:\Program Files\Microsoft\jdk-*", "C:\Program Files\Eclipse Adoptium\jdk-*", "C:\Program Files\Java\jdk-*" -ErrorAction SilentlyContinue |
         Sort-Object Name -Descending | Select-Object -First 1
-    if (-not $JdkDir) { throw "JDK not found. Install JDK 17+ and ensure javac is on PATH." }
+    if (-not $JdkDir) { throw "JDK not found. Install JDK 17+ and ensure JAVA_HOME is set or javac is on PATH." }
     $JdkBin = Join-Path $JdkDir.FullName "bin"
 }
 
@@ -120,20 +121,89 @@ Write-Host "[PetitPad APK] Dexing $($ClassFiles.Count) class files..."
 & $D8 --min-api 26 --lib $AndroidJar --output $DexDir @ClassFiles
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 8. Package classes.dex into APK (keep resources.arsc stored)
+# 7b. Build Rust ARM64 native core (libpetitpad_core.so) with 16KB ELF page alignment
+$NativeSoDir = Join-Path $BuildDir "native\lib\arm64-v8a"
+$RustTargetSo = Join-Path $Root "rust\target\aarch64-linux-android\release\libpetitpad_core.so"
+if (-not $SkipRustBuild) {
+    $CargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+    if ($CargoCmd) {
+        $CargoExe = $CargoCmd.Source
+    } else {
+        $CargoExe = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+    }
+    if (-not $CargoExe -or -not (Test-Path $CargoExe)) {
+        throw "cargo not found. Install Rust with target aarch64-linux-android, or pass -SkipRustBuild if libpetitpad_core.so is already built."
+    }
+
+    $NdkRoot = $null
+    if ($env:ANDROID_NDK_HOME -and (Test-Path $env:ANDROID_NDK_HOME)) {
+        $NdkRoot = $env:ANDROID_NDK_HOME
+    } else {
+        $NdkParent = Join-Path $Sdk "ndk"
+        if (Test-Path $NdkParent) {
+            $NdkDir = Get-ChildItem -Directory $NdkParent -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+            if ($NdkDir) { $NdkRoot = $NdkDir.FullName }
+        }
+    }
+    if (-not $NdkRoot) {
+        throw "Android NDK not found. Set ANDROID_NDK_HOME or install NDK under $Sdk\ndk."
+    }
+
+    $AndroidLinker = Join-Path $NdkRoot "toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android26-clang.cmd"
+    if (-not (Test-Path $AndroidLinker)) {
+        throw "Android NDK aarch64-linux-android26-clang.cmd not found under $NdkRoot"
+    }
+
+    Write-Host "[PetitPad APK] Building Rust ARM64 core (libpetitpad_core.so)..."
+    Write-Host "[PetitPad APK] NDK: $NdkRoot"
+    $prevLinker = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+    $prevRustflags = $env:RUSTFLAGS
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $AndroidLinker
+    $env:RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384"
+    Push-Location -LiteralPath (Join-Path $Root "rust")
+    try {
+        & $CargoExe build --release --target aarch64-linux-android -p petitpad-jni
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
+        $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $prevLinker
+        $env:RUSTFLAGS = $prevRustflags
+    }
+}
+if (-not (Test-Path $RustTargetSo)) {
+    throw "Missing native library: $RustTargetSo"
+}
+New-Item -ItemType Directory -Force -Path $NativeSoDir | Out-Null
+Copy-Item -Force -LiteralPath $RustTargetSo -Destination (Join-Path $NativeSoDir "libpetitpad_core.so")
+
+# 8. Package classes.dex and lib/arm64-v8a/libpetitpad_core.so into APK (STORED / uncompressed)
 Write-Host "[PetitPad APK] Packaging classes.dex..."
 & $JarExe uf0 $LinkedApk -C $DexDir classes.dex
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 9. Align APK
-$AlignedApk = Join-Path $BuildDir "aligned.apk"
-Write-Host "[PetitPad APK] Running zipalign..."
-& $Zipalign -f -p 4 $LinkedApk $AlignedApk
+Write-Host "[PetitPad APK] Packaging lib/arm64-v8a/libpetitpad_core.so (STORED)..."
+& $JarExe uf0 $LinkedApk -C (Join-Path $BuildDir "native") lib/arm64-v8a/libpetitpad_core.so
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 9. Align APK (16KB page alignment -P 16 for Android 15/16)
+$AlignedApk = Join-Path $BuildDir "aligned.apk"
+Write-Host "[PetitPad APK] Running zipalign (-P 16)..."
+& $Zipalign -f -P 16 -v 4 $LinkedApk $AlignedApk | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[PetitPad APK] Fallback zipalign (-p 4)..."
+    & $Zipalign -f -p 4 $LinkedApk $AlignedApk
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+& $Zipalign -c -P 16 -v 4 $AlignedApk | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    & $Zipalign -c -p 4 $AlignedApk
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 
 # 10. Export the aligned, unsigned package. Sign it with your own key before installing.
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $OutApk = Join-Path $OutputDirectory "PetitPad-aligned-unsigned.apk"
 Copy-Item -LiteralPath $AlignedApk -Destination $OutApk -Force
-Write-Host "[PetitPad APK] Unsigned build: $OutApk"
+Write-Host "[PetitPad APK] Unsigned build (16KB aligned): $OutApk"
 Get-FileHash -Algorithm SHA256 -LiteralPath $OutApk

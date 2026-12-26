@@ -34,6 +34,12 @@ const workbenchApi = {
     window.AndroidPad.openAccessibilitySettings();
   },
 
+  goHome(){
+    if(typeof window.AndroidPad?.goHome === "function"){
+      window.AndroidPad.goHome();
+    }
+  },
+
   async post(url, body){
     if(window.AndroidPad && typeof window.AndroidPad.callApi === "function"){
       try{

@@ -936,3 +936,51 @@ input[type="range"]:active::-webkit-slider-thumb{transform:scale(0.95);backgroun
   .rail-btn:hover .ico-telemetry .ico-pulse{animation:none}
   .rail-tip{clip-path:none !important;transform:translate3d(0,-50%,0) scale(1)}
 }
+
+/* ---------- Android 平板工作台增强（TB321FU 2560×1600 触控优化） ---------- */
+.float-top-left{
+  display:flex;align-items:center;gap:10px;min-width:0;
+}
+.android-home-pill{
+  color:var(--sky-strong);
+  background:rgba(239,246,255,.94);
+  border-color:#BFDBFE;
+  font-weight:600;
+}
+.android-home-pill:active{
+  transform:scale(.97);
+  background:#DBEAFE;
+}
+body.android-tablet .float-pill{
+  min-height:44px;
+  padding:0 16px;
+  font-size:14px;
+  border-radius:999px;
+}
+body.android-tablet .center-stamp{
+  font-size:13px;
+  font-weight:600;
+  color:#0F172A;
+  background:rgba(236,253,245,.92);
+  border:1px solid #A7F3D0;
+  padding:6px 14px;
+  border-radius:999px;
+}
+body.android-tablet .seg button,
+body.android-tablet .btn-primary,
+body.android-tablet .btn-ghost{
+  min-height:44px;
+}
+body.android-tablet .action-row{
+  min-height:48px;
+  padding:10px 14px;
+}
+body.android-tablet .insp-section{
+  border-radius:16px;
+}
+body.android-tablet .insp-body{
+  gap:14px;
+}
+body.android-tablet #power .pill-kbd{
+  display:none !important;
+}

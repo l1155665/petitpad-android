@@ -1,8 +1,10 @@
 build/
 dist/
+rust/target/
 *.apk
 *.idsig
 *.jks
 *.p12
+*.keystore
 __pycache__/
 android/tests/java-test-*/

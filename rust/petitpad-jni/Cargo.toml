@@ -1,0 +1,14 @@
+[package]
+name = "petitpad-jni"
+version = "0.4.0"
+edition = "2021"
+description = "Zero-dependency panic-safe JNI bridge for PetitPad libpetitpad_core.so"
+license = "MIT"
+
+[lib]
+name = "petitpad_core"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+petitpad-core = { path = "../petitpad-core" }

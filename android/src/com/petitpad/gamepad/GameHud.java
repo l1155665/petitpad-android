@@ -13,9 +13,13 @@ final class GameHud {
     static float movementRadius(boolean tablet) { return tablet ? 0.080f : 0.065f; }
 
     static boolean supportsAction(String id, boolean tablet) {
-        // The previous tablet vault point overlaps the tool picker. Until the
-        // context-sensitive vault button is locally calibrated, suppress it.
-        return !tablet || !"vault".equals(id);
+        // Context-dependent actions use a verified HUD target in GameTouchController.
+        return !tablet || (!"vault".equals(id) && !"interact".equals(id) && !TabletMapScreen.supports(id));
+    }
+
+    /** Tablet actions owned by the dialogue chooser while an NPC choice list is on screen. */
+    static boolean dialogNavigationAction(String id) {
+        return "interact".equals(id) || "meal".equals(id) || "map".equals(id);
     }
 
     static float actionX(PadState.ActionSpec action, boolean tablet) {

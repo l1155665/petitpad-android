@@ -1,0 +1,10 @@
+[package]
+name = "petitpad-core"
+version = "0.4.0"
+edition = "2021"
+description = "Pure-Rust core algorithms, state machines, and zero-allocation vision engine for PetitPad Tablet"
+license = "MIT"
+
+[lib]
+name = "petitpad_core"
+path = "src/lib.rs"
